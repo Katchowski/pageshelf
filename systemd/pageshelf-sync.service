@@ -1,0 +1,10 @@
+[Unit]
+Description=Upload queued Pageshelf files and verify receipts
+ConditionPathExists=%h/.config/pageshelf/sync.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/lib/pageshelf/sync.py sync
+TimeoutStartSec=8min
+NoNewPrivileges=yes
+UMask=0077

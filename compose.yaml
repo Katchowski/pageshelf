@@ -1,0 +1,17 @@
+services:
+  pageshelf:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      ADMIN_KEY: ${ADMIN_KEY:?Run python3 init.py first}
+      INGEST_KEY: ${INGEST_KEY:?Run python3 init.py first}
+      SECURE_COOKIE: ${SECURE_COOKIE:-true}
+    ports:
+      - "${SHELF_BIND:-127.0.0.1}:${SHELF_PORT:-8080}:8080"
+    volumes:
+      - library:/data
+volumes:
+  library:
