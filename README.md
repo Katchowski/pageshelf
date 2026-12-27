@@ -6,20 +6,21 @@ The server starts empty. There are no sample libraries, external fonts, analytic
 
 ## Host with Docker Compose
 
-Run from a checkout with current Docker Compose and Python 3.10+. Use a dedicated HTTPS hostname. Replace the example origin **before** generating settings.
+Compose starts **only Pageshelf**, serving HTTP on `127.0.0.1:8080`. It does not install a reverse proxy, manage certificates or bind ports 80 and 443. Use Docker Compose and Python 3.10+ from the project directory.
 
 ```sh
-python3 init.py https://shelf.example.org
+python3 init.py
 docker compose up -d --build --wait
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-`init.py` creates two mode-0600 files without printing secrets or replacing existing settings:
+`init.py` writes `.env` with mode 0600. Keep it on the server. Save `ADMIN_KEY` in your password manager for sign-in. `INGEST_KEY` is a separate upload-only key.
 
-- `.env` stays on the host. Put its generated `ADMIN_KEY` in your password manager and use that key to sign in. `INGEST_KEY` is a separate random key.
-- `sync.env` contains only `PAGESHELF_URL` and `INGEST_KEY`. Transfer it privately to the machine producing your pages. Omit the origin to skip creating this file.
+**For automated uploads**, use `python3 init.py https://shelf.example.org` **instead of** the first command, substituting your existing HTTPS origin. This also creates a private `sync.env` for the client. The URL only tells the client where to send files; it does not change the server listener. If you already initialized the server, create the mode-0600 client file with `PAGESHELF_URL` and the existing `INGEST_KEY` rather than regenerating keys.
 
-Proxy the root of the HTTPS host to `http://127.0.0.1:8080`. Forward `Authorization` unmodified and allow 36 MiB request bodies. Do not cache or rewrite the HTML, strip security headers, or log request bodies or authorization headers. For a proxy on another machine, use an encrypted tunnel to loopback, or bind `SHELF_BIND` to a VPN interface restricted to the proxy. `SHELF_PORT` changes the published port. Secure cookies are on by default. Only for a local HTTP test, run `SECURE_COOKIE=false docker compose up -d --build --wait` on loopback. Never use plaintext HTTP across the network.
+**HTTP endpoint:** Leave the default binding for a same-host upstream. For a separate host, set `SHELF_BIND` in `.env` to the server's private tunnel address and restrict access to the upstream caller. `SHELF_PORT` changes the published port. Use the resulting address for the health check. The app expects `/` at the hostname root, intact `Authorization` and security headers, and support for request bodies up to 36 MiB. Keep responses uncached and credentials out of logs.
+
+Browser sessions use secure cookies by default. Keep HTTPS on the browser-facing side. Only for a loopback HTTP test, run `SECURE_COOKIE=false docker compose up -d --build --wait`.
 
 The container runs as a non-root user with a read-only root filesystem. The named volume `library` is mounted at `/data`. For a consistent backup, stop the service, snapshot the entire volume including any SQLite sidecars, then start it again. Keep a private backup of `.env` separately. Restore with the service stopped. `docker compose down` preserves the volume; **`down -v` destroys it**. Upgrade with `docker compose up -d --build --wait`. Rotate keys in `.env` and recreate the container, updating the client's file too. Restarting invalidates all browser sessions.
 
