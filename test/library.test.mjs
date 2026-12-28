@@ -133,3 +133,52 @@ test('category sections stay contiguous for distinct but numerically equal label
   const rows=await (await call(pages+'?sort=category')).json();
   assert.deepEqual(rows.map(r=>r.title),['B','A','C']);
 });
+
+test('the memory bridge follows leading comments and the standards-mode doctype', async t => {
+  const {call} = await setup(t);
+  const prefix = '\uFEFF \n<!-- example: <!doctype html>\n-->\n<!-- generated -->\t<!DOCTYPE html>';
+  const body = '<html><head><title>Notes</title></head></html>';
+  const {id} = await (await call(pages,{body:{...sample,html:prefix+body}})).json();
+  const view = await call(`${pages}/${id}/view?memory=1`);
+  const html = Buffer.from(await view.arrayBuffer()).toString('utf8');
+  assert.equal(html.slice(0,prefix.length),prefix);
+  assert.ok(html.startsWith('<script data-page=',prefix.length));
+  assert.ok(html.endsWith('</script>'+body));
+});
+
+test('only the owner can save bounded, versioned state, separate from the page', async t => {
+  const {call,ingest} = await setup(t);
+  const add = async html => pages+'/'+(await (await call(pages,{body:{...sample,html}})).json()).id;
+  const page = await add(sample.html), other = await add('<p>Other</p>');
+  const uri = page+'/state';
+  const load = async url => (await call(url)).json();
+  const state = {storage:{progress:'</script><script>bad()</script>水'}};
+  const save = (revision,value=state,token) => call(uri,{token,method:'PUT',body:{revision,state:value}});
+  for (const token of [null,ingest]) {
+    assert.equal((await call(uri,{token})).status,401);
+    assert.equal((await save(0,state,token)).status,401);
+  }
+  const fresh = {revision:0,state:{}};
+  assert.deepEqual(await load(uri),fresh);
+  for (const pair of [[0,[]],['0',state],[0,null],[-1,state]]) assert.equal((await save(...pair)).status,400);
+  assert.equal((await save(0,{large:'x'.repeat(1048576)})).status,413);
+  assert.equal((await save(10)).status,409);
+  assert.deepEqual(await (await save(0)).json(),{revision:1});
+  assert.equal((await save(0,{})).status,409);
+  assert.deepEqual(await load(uri),{revision:1,state});
+  assert.deepEqual(await load(other+'/state'),fresh);
+  const view = await call(page+'/view?memory=1');
+  assert.doesNotMatch(view.headers.get('content-security-policy'),/allow-same-origin/);
+  const html = await view.text();
+  assert.match(html,/^<!doctype html><script/i);
+  assert.doesNotMatch(html,/bad\(\)/);
+  for (const path of ['/view','/download']) {
+    assert.deepEqual(Buffer.from(await (await call(page+path)).arrayBuffer()),Buffer.from(sample.html));
+  }
+  assert.deepEqual(await (await save(1,{})).json(),{revision:2});
+  assert.equal((await save(0)).status,409);
+  assert.deepEqual(await load(uri),{revision:2,state:{}});
+  await call(page,{method:'DELETE'});
+  assert.equal((await call(uri)).status,404);
+  assert.equal((await save(2)).status,404);
+});

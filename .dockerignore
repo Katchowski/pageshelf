@@ -6,5 +6,6 @@ src/**
 !src/index.html
 !src/style.css
 !src/catalog.js
-!src/art.js
+!src/bridge.js
+!src/reader.js
 !src/app.js

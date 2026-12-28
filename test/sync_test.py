@@ -1,5 +1,6 @@
 """Exercise the actual client against a disposable server, never the operator's configuration."""
 
+import hashlib
 import json
 import os
 import secrets
@@ -78,6 +79,44 @@ class ImportTest(unittest.TestCase):
         self.client("queue", "Maps", self.file)
         self.assertIn("1 verified", self.client("sync"))
         self.assertEqual(len(self.library()), 2)
+
+    def test_publish_returns_one_verified_link_and_leaves_other_files_pending(self):
+        self.assertEqual(self.client("publish", "Maps", self.file, ok=False), "")
+        self.launch()
+        self.file.write_text("<title>New</title>")
+        link = self.client("publish", "Maps", self.file).strip()
+        (row,) = self.library()
+        self.assertEqual(row["title"], "New")
+        self.assertEqual(link, self.url + "/?page=" + row["id"])
+        self.assertEqual(self.client("publish", "Maps", self.file).strip(), link)
+        self.assertIn("1 pending", self.client("plan"))
+        self.assertIn("1 verified", self.client("sync"))
+        self.assertEqual(len(self.library()), 2)
+
+    def test_publish_keeps_approved_snapshot_when_queue_changes_during_readiness(self):
+        self.launch()
+        digest = hashlib.sha256(self.file.read_bytes()).hexdigest()
+        # Change the queued file at the readiness barrier without racing a timer.
+        client = """
+import sync
+
+check = sync.check_endpoint
+def replace_queued(url, key):
+    (sync.INBOX / 'Maps/notes.html').write_text('<p>Replacement</p>')
+    check(url, key)
+
+sync.check_endpoint = replace_queued
+raise SystemExit(sync.main())
+"""
+        link = subprocess.check_output(
+            ["python3", "-B", "-c", client, "publish", "Maps", self.file],
+            env=self.env,
+            text=True,
+        ).strip()
+        (row,) = self.library()
+        self.assertEqual(row["sha256"], digest)
+        self.assertEqual(link, self.url + "/?page=" + row["id"])
+        self.assertIn("1 pending", self.client("plan"))
 
     def test_bad_perms_and_wrong_key_cannot_upload(self):
         self.launch()

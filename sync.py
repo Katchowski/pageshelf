@@ -74,7 +74,7 @@ def queue(category, source):
         except FileExistsError:
             if inspect(dest)[1] != digest:
                 raise ValueError("Queue collision; use another filename.")
-    print("Queued", dest.relative_to(INBOX))
+    return dest, raw, digest
 
 
 def configuration():
@@ -155,11 +155,20 @@ def deliver(url, key, path, raw, digest):
 ERRORS = (ValueError, OSError, sqlite3.Error, http.client.HTTPException)
 
 
+def check_endpoint(url, key):
+    if request(url, key, "ingest") != {"ready": True}:
+        raise ValueError("Not a Pageshelf ingestion endpoint.")
+
+
+def send_file(db, url, key, path, raw, digest):
+    ident = deliver(url, key, path, raw, digest)
+    with db:
+        db.execute("INSERT OR REPLACE INTO sent VALUES (?,?,?)", (url, digest, ident))
+    return ident
+
+
 def process(db, send, replay):
     url, key = configuration() if send or CONFIG.exists() else ("", "")
-    db.execute(
-        "CREATE TABLE IF NOT EXISTS sent (origin TEXT, digest TEXT, id TEXT, PRIMARY KEY(origin,digest))"
-    )
     pending = verified = failed = 0
     checked = False
     seen = set()
@@ -193,15 +202,9 @@ def process(db, send, replay):
                     print(path.relative_to(INBOX))
                     continue
                 if not checked:
-                    if request(url, key, "ingest") != {"ready": True}:
-                        raise ValueError("Not a Pageshelf ingestion endpoint.")
+                    check_endpoint(url, key)
                     checked = True
-                ident = deliver(url, key, path, raw, digest)
-                with db:
-                    db.execute(
-                        "INSERT OR REPLACE INTO sent VALUES (?,?,?)",
-                        (url, digest, ident),
-                    )
+                send_file(db, url, key, path, raw, digest)
                 verified += 1
             except ERRORS as exc:
                 failed += 1
@@ -218,11 +221,13 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
-    enqueue = subs.add_parser(
-        "queue", help="Copy one finished file into a private category"
-    )
-    enqueue.add_argument("category")
-    enqueue.add_argument("source", type=Path)
+    for command, help_text in [
+        ("queue", "Copy one finished file into a private category"),
+        ("publish", "Queue one file, send it now and print its verified reader URL"),
+    ]:
+        enqueue = subs.add_parser(command, help=help_text)
+        enqueue.add_argument("category")
+        enqueue.add_argument("source", type=Path)
     subs.add_parser("plan", help="List pending files without network access")
     submit = subs.add_parser("sync", help="Send pending files and verify receipts")
     submit.add_argument(
@@ -235,10 +240,21 @@ def main():
         if INBOX.is_symlink() or ROOT.is_symlink():
             raise ValueError("Outbox must not be a symlink.")
         INBOX.mkdir(parents=True, mode=0o700, exist_ok=True)
-        if args.command == "queue":
-            queue(args.category, args.source)
-            return 0
+        if args.command in {"queue", "publish"}:
+            path, raw, digest = queue(args.category, args.source)
+            if args.command == "queue":
+                print("Queued", path.relative_to(INBOX))
+                return 0
         with closing(sqlite3.connect(ROOT / "receipts.sqlite")) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS sent (origin TEXT, digest TEXT, id TEXT, PRIMARY KEY(origin,digest))"
+            )
+            if args.command == "publish":
+                url, key = configuration()
+                check_endpoint(url, key)
+                ident = send_file(db, url, key, path, raw, digest)
+                print(f"{url}/?page={ident}")
+                return 0
             return process(db, args.command == "sync", getattr(args, "replay", False))
     except ERRORS as exc:
         print("Pageshelf:", exc, file=sys.stderr)

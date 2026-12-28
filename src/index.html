@@ -5,39 +5,40 @@
 <!-- styles -->
 </head><body>
 <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
-  <symbol id="mark" viewBox="0 0 36 36"><path fill="#ebbcba" d="M2 9 18 2l16 7-16 8z"/><path fill="#c4a7e7" d="m2 14 16 8 16-8v5l-16 8-16-8z"/><path fill="#9ccfd8" d="m2 23 16 8 16-8v4l-16 8-16-8z"/></symbol>
+  <symbol id="mark" viewBox="0 0 36 36">
+    <rect x="2" y="5" width="7" height="26" rx="2" fill="#ebbcba"/><rect x="12" y="9" width="6" height="22" rx="2" fill="#c4a7e7"/>
+    <path d="M21 7l6-2 7 24-6 2z" fill="#9ccfd8"/><path stroke="#191724" stroke-width="1.6" d="M2 11h7m3 14h6m8-1 7-2"/>
+  </symbol>
 </defs></svg>
 <noscript>Enable JavaScript to open the library.</noscript>
 <div id="boot" role="status">Opening Pageshelf…</div>
 <section id="gate" hidden>
   <form id="login">
     <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Pageshelf</div>
-    <div class="scene" aria-hidden="true"></div>
-    <h1>Open your library</h1>
+    <h1>Sign in to your library</h1>
     <label>Library key<input id="key" type="password" required autocomplete="current-password" placeholder="Enter your admin key"></label>
     <p class="error" role="alert"></p><button class="primary">Sign in</button>
   </form>
 </section>
 <div id="shelf" hidden>
 <a href="#main" class="skip">Skip to pages</a>
-<header><div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Pageshelf</div>
-  <label class="search"><i data-icon="search"></i><input type="search" id="search" aria-label="Search pages" placeholder="Search pages, files, categories…" autocomplete="off"><kbd>/</kbd></label>
+<header><h1 class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Pageshelf</h1>
   <button id="upload" class="primary"><i data-icon="plus"></i>Upload</button>
   <button id="logout" class="icon" title="Sign out" aria-label="Sign out"><i data-icon="logout"></i></button>
 </header>
-<div class="layout">
-<aside><nav id="nav" aria-label="Library"></nav>
-  <div class="bottom"><div id="volume"></div><small id="mode"></small></div>
-</aside>
 <main id="main" tabindex="-1">
-  <div class="bar"><h1 id="heading"></h1><span id="count" role="status"></span>
-    <div class="view"><label class="order"><i data-icon="sort"></i><select id="sort" aria-label="Sort pages"><option value="recent">Newest first</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option><option value="category">Category</option></select></label>
-      <div class="toggle" role="group" aria-label="Layout"><button id="grid" title="Grid view" aria-label="Grid view" class="icon" aria-pressed="true"><i data-icon="grid"></i></button><button id="list" title="List view" aria-label="List view" class="icon" aria-pressed="false"><i data-icon="list"></i></button></div>
+  <label class="search"><i data-icon="search"></i><input type="search" id="search" aria-label="Search pages" placeholder="Search your pages…" autocomplete="off"><kbd>/</kbd></label>
+  <div class="bar">
+    <button id="favorites" aria-pressed="false"><i data-icon="star"></i>Favorites</button>
+    <select id="filter" aria-label="Filter by category"></select>
+    <div class="view">
+      <select id="sort" aria-label="Sort pages"><option value="pinned">Favorites first</option><option value="recent">Newest first</option><option value="oldest">Oldest first</option><option value="title">Title A–Z</option><option value="category">Category</option></select>
+      <div class="toggle" role="group" aria-label="Layout"><button id="list" title="List view" aria-label="List view" class="icon" aria-pressed="true"><i data-icon="list"></i></button><button id="grid" title="Grid view" aria-label="Grid view" class="icon" aria-pressed="false"><i data-icon="grid"></i></button></div>
     </div>
   </div>
   <div id="message" role="status"></div><div id="results"></div>
+  <footer><span id="count" role="status"></span><span id="mode"></span></footer>
 </main>
-</div>
 </div>
 <dialog id="editor" aria-labelledby="formTitle">
   <form id="details">
@@ -52,8 +53,17 @@
 </dialog>
 <dialog id="confirm" aria-labelledby="deleteTitle"><h2 id="deleteTitle">Delete this page?</h2><p id="warning"></p><p class="error" role="alert"></p><div class="actions"><button class="close" autofocus>Cancel</button><button class="danger" id="destroy">Delete page</button></div></dialog>
 <dialog id="reader" aria-labelledby="reading">
-  <div class="row"><button class="close"><i data-icon="back"></i>Library</button><strong id="reading"></strong><a id="download" download><i data-icon="download"></i>Download</a></div>
+  <div class="row">
+    <button id="library" aria-label="Library"><i data-icon="back"></i><span>Library</span></button>
+    <strong id="reading"></strong>
+    <small id="memory" role="status"></small>
+    <button id="retry" hidden>Retry</button>
+    <button class="icon" id="copy" aria-label="Copy link" title="Copy link"><i data-icon="link"></i></button>
+    <button class="icon" id="reset" aria-label="Reset progress" title="Reset progress"><i data-icon="reset"></i></button>
+    <a class="icon" id="download" download aria-label="Download original" title="Download original"><i data-icon="download"></i></a>
+  </div>
   <iframe title="Page viewer" referrerpolicy="no-referrer" sandbox="allow-scripts allow-downloads"></iframe>
 </dialog>
+<dialog id="resetDialog" aria-labelledby="resetTitle"><h2 id="resetTitle">Reset progress?</h2><p>Clear this page’s saved data on all devices. Your HTML file won’t change.</p><p class="error" role="alert"></p><div class="actions"><button class="close" autofocus>Cancel</button><button class="danger" id="clearProgress">Reset progress</button></div></dialog>
 <!-- app -->
 </body></html>

@@ -2,11 +2,25 @@ import {bundle} from './build.mjs';
 import catalog from './src/catalog.js';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdirSync} from 'node:fs';
+import {mkdirSync, readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {timingSafeEqual, randomBytes, createHash} from 'node:crypto';
 
 const pages = '/api/v1/pages';
+const bridge = readFileSync(new URL('./src/bridge.js',import.meta.url),'utf8');
+
+// Only the reader gets the bridge. Avoid parsing saved strings as HTML or JavaScript.
+function withMemory(content,id,{revision,state}) {
+  const html = Buffer.from(content).toString('utf8');
+  // Consume one prefix token at a time, never backtracking across comments.
+  const leading = /\s+|<!--.*?-->/sy;
+  let offset = 0;
+  while (leading.test(html)) offset = leading.lastIndex;
+  const doctype = /^<!doctype\s+html\b[^>]*>/i.exec(html.slice(offset));
+  if (doctype) offset += doctype[0].length;
+  const encoded = Buffer.from(JSON.stringify(state)).toString('base64');
+  return html.slice(0,offset) + `<script data-page="${id}" data-revision="${revision}" data-state="${encoded}">${bridge}</script>` + html.slice(offset);
+}
 const fields = 'id, title, filename, category, created, starred, size, sha256';
 
 function equal(a, b) {
@@ -25,6 +39,7 @@ function send(res, status, value, type = 'application/json') {
 
 async function readBody(req, limit = 4096) {
   if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) fail(415, 'Send JSON.');
+  if (Number(req.headers['content-length']) > limit) fail(413, 'Request too large.');
   const chunks = [];
   let bytes = 0;
   for await (const chunk of req) {
@@ -53,11 +68,15 @@ export function createShelf({dir, admin, ingest, secure = true}) {
   }
   mkdirSync(dir, {recursive:true, mode:0o700});
   const db = new DatabaseSync(join(dir,'library.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS pages (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, filename TEXT NOT NULL, category TEXT NOT NULL,
       created INTEGER NOT NULL, starred INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL,
       sha256 TEXT UNIQUE NOT NULL, content BLOB NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS page_state (
+      page_id TEXT PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL, snapshot TEXT NOT NULL
     ) STRICT;`);
   const list = db.prepare(`SELECT ${fields} FROM pages ORDER BY created DESC, rowid DESC`);
 
@@ -66,6 +85,29 @@ export function createShelf({dir, admin, ingest, secure = true}) {
   const byDigest = db.prepare('SELECT id, sha256 FROM pages WHERE sha256=?');
   const receipt = db.prepare('SELECT id, sha256 FROM pages WHERE id=?');
   const file = db.prepare('SELECT filename, content FROM pages WHERE id=?');
+
+  const progress = db.prepare('SELECT revision, snapshot FROM page_state WHERE page_id=?');
+  const createState = db.prepare('INSERT INTO page_state VALUES (?,1,?) ON CONFLICT(page_id) DO NOTHING');
+  const changeState = db.prepare('UPDATE page_state SET revision=revision+1, snapshot=? WHERE page_id=? AND revision=?');
+
+  function loadState(id) {
+    const row = progress.get(id);
+    return row ? {revision:row.revision,state:JSON.parse(row.snapshot)} : {revision:0,state:{}};
+  }
+
+  async function saveState(req,res,id) {
+    const {revision,state} = await readBody(req,1048576);
+    if (!Number.isSafeInteger(revision) || revision<0 || !state || typeof state!=='object' || Array.isArray(state)) {
+      fail(400,'Expected a state object and its revision.');
+    }
+    if (!receipt.get(id)) fail(404,'Page not found.');
+    let snapshot;
+    try { snapshot = JSON.stringify(state); } catch { fail(400,'State is too deeply nested.'); }
+    // Reset writes {} with a new revision so pre-reset tabs cannot silently resurrect it.
+    const result = revision===0 ? createState.run(id,snapshot) : changeState.run(snapshot,id,revision);
+    if (!result.changes) fail(409,'A newer save exists. Reopen this page to load it.');
+    return send(res,200,{revision:revision+1});
+  }
 
   function store(res, body) {
     const filename = label(body.filename,'filename',255);
@@ -121,11 +163,18 @@ export function createShelf({dir, admin, ingest, secure = true}) {
       res.setHeader('Set-Cookie',`${name}=; Max-Age=0; ${flags}`);
       return send(res,204);
     }
-    const match = /^\/api\/v1\/pages\/([a-f0-9]{32})(?:\/(receipt|download|view))?$/.exec(path);
+    const match = /^\/api\/v1\/pages\/([a-f0-9]{32})(?:\/(receipt|download|view|state))?$/.exec(path);
     const upload = method === 'POST' && path === pages;
     const verify = method === 'GET' && match?.[2] === 'receipt';
     if (!owner && !((upload || verify) && equal(auth, 'Bearer ' + ingest))) fail(401, 'Sign in with your library key.');
     if (upload) return store(res, await readBody(req, 36 * 1024 * 1024));
+    if (match?.[2]==='state') {
+      if (method==='PUT') return saveState(req,res,match[1]);
+      if (method==='GET') {
+        if (!receipt.get(match[1])) fail(404,'Page not found.');
+        return send(res,200,loadState(match[1]));
+      }
+    }
     if (verify) {
       const row = receipt.get(match[1]);
       if (!row) fail(404, 'Page not found.');
@@ -141,7 +190,9 @@ export function createShelf({dir, admin, ingest, secure = true}) {
           "frame-ancestors 'self'", "script-src 'unsafe-inline' blob: data:", "style-src 'unsafe-inline' data:",
           'img-src data: blob:', 'font-src data:', 'media-src data: blob:', 'worker-src blob:'
         ].join('; '));
-        return send(res,200,row.content,'text/html');
+        const body = url.searchParams.get('memory')==='1'
+          ? withMemory(row.content,match[1],loadState(match[1])) : row.content;
+        return send(res,200,body,'text/html');
       }
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(row.filename).replaceAll("'",'%27')}`);
       return send(res,200,row.content,'application/octet-stream');

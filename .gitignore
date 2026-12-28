@@ -11,7 +11,8 @@
 !/src/
 !/src/index.html
 !/src/app.js
-!/src/art.js
+!/src/bridge.js
+!/src/reader.js
 !/src/style.css
 !/src/catalog.js
 !/test/
