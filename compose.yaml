@@ -11,7 +11,7 @@ services:
       SECURE_COOKIE: ${SECURE_COOKIE:-true}
       REFRESH_TARGET: ${REFRESH_TARGET:-}
     ports:
-      - "${SHELF_BIND:-127.0.0.1}:${SHELF_PORT:-8080}:8080"
+      - "${SHELF_BIND:-0.0.0.0}:${SHELF_PORT:-8080}:8080"
     volumes:
       - library:/data
 volumes:
