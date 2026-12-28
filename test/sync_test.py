@@ -35,12 +35,14 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr)
         return result.stdout
 
-    def launch(self):
-        self.admin = secrets.token_hex(32)
-        self.ingest = secrets.token_hex(32)
+    def launch(self, target=""):
+        if not target:
+            self.admin = secrets.token_hex(32)
+            self.ingest = secrets.token_hex(32)
         env = dict(
             self.env,
             ADMIN_KEY=self.admin,
+            REFRESH_TARGET=target,
             INGEST_KEY=self.ingest,
             HOST="127.0.0.1",
             PORT="0",
@@ -49,6 +51,7 @@ class ImportTest(unittest.TestCase):
         server = subprocess.Popen(
             ["node", "server.mjs"], stdout=subprocess.PIPE, text=True, env=env
         )
+        self.server = server
         self.addCleanup(server.stdout.close)
         self.addCleanup(server.wait, 10)
         self.addCleanup(server.terminate)
@@ -117,6 +120,68 @@ raise SystemExit(sync.main())
         self.assertEqual(row["sha256"], digest)
         self.assertEqual(link, self.url + "/?page=" + row["id"])
         self.assertIn("1 pending", self.client("plan"))
+
+    def test_allow_refresh_preserves_existing_server_settings(self):
+        script = Path("init.py").resolve()
+        envfile = self.home / ".env"
+        subprocess.run(
+            ["python3", script], cwd=self.home, check=True, capture_output=True
+        )
+        original = envfile.read_bytes()
+        target = secrets.token_hex(16) + ":" + secrets.token_hex(32)
+
+        def enable(value):
+            return subprocess.run(
+                ["python3", script, "--allow-refresh", value],
+                cwd=self.home,
+                capture_output=True,
+                check=False,
+            ).returncode
+
+        self.assertNotEqual(enable("invalid"), 0)
+        self.assertEqual(enable(target), 0)
+        self.assertEqual(enable(target), 0)
+        self.assertNotEqual(enable("b" * 32 + ":" + "c" * 64), 0)
+        self.assertTrue(
+            envfile.read_bytes() == original + f"REFRESH_TARGET={target}\n".encode()
+        )
+        self.assertEqual(envfile.stat().st_mode & 0o777, 0o600)
+
+    def test_refresh_one_link_without_queue_growth(self):
+        self.launch()
+        link = self.client("publish", "Maps", self.file).strip()
+        ident = link.split("=")[1]
+        target = self.client("prepare-refresh", ident).strip()
+        cfg = self.config.with_name("refresh.env")
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+        self.assertRegex(target, "^" + ident + ":[a-f0-9]{64}$")
+        self.assertNotIn(self.ingest, cfg.read_text())
+        self.assertEqual(self.client("prepare-refresh", ident, ok=False), "")
+        self.file.write_text("<title>Changed</title>New data")
+        self.client("refresh", ident, self.file, ok=False)  # feature still disabled
+        self.server.terminate()
+        self.server.wait(timeout=5)
+        old_url = self.url
+        self.launch(target)
+        cfg.write_text(cfg.read_text().replace(old_url, self.url))
+        self.config.unlink()  # hourly client does not require the upload key
+        self.client("refresh", "a" * 32, self.file, ok=False)
+        for _ in range(2):
+            self.assertEqual(
+                self.client("refresh", ident, self.file).strip(),
+                self.url + "/?page=" + ident,
+            )
+        (row,) = self.library()
+        self.assertEqual(row["id"], ident)
+        self.assertEqual(
+            row["sha256"], hashlib.sha256(self.file.read_bytes()).hexdigest()
+        )
+        self.assertEqual(row["title"], "Notes & maps")
+        self.assertEqual(
+            len(list(self.home.glob(".local/share/pageshelf/inbox/*/*.html"))), 1
+        )
+        cfg.chmod(0o644)
+        self.client("refresh", ident, self.file, ok=False)
 
     def test_bad_perms_and_wrong_key_cannot_upload(self):
         self.launch()

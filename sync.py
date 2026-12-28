@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import tempfile
@@ -77,13 +78,13 @@ def queue(category, source):
     return dest, raw, digest
 
 
-def configuration():
-    if CONFIG.is_symlink() or not CONFIG.is_file():
-        raise ValueError(f"Configure {CONFIG} first.")
-    if CONFIG.stat().st_mode & 0o077 or CONFIG.stat().st_uid != os.getuid():
-        raise ValueError("Use a private sync.env owned by this user, mode 0600.")
+def configuration(path=CONFIG, field="INGEST_KEY"):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Configure {path} first.")
+    if path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid():
+        raise ValueError(f"Use a private {path.name} owned by this user, mode 0600.")
     settings = {}
-    for line in CONFIG.read_text().splitlines():
+    for line in path.read_text().splitlines():
         if line.strip() and not line.lstrip().startswith("#"):
             k, _, v = line.partition("=")
             settings[k.strip()] = v.strip()
@@ -95,13 +96,13 @@ def configuration():
         u.scheme == "http" and u.hostname in {"127.0.0.1", "::1"}
     ):
         raise ValueError("Use HTTPS or an HTTP loopback tunnel.")
-    key = settings.get("INGEST_KEY", "")
+    key = settings.get(field, "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", key):
-        raise ValueError("Invalid ingest key format.")
+        raise ValueError(f"Invalid {field} format.")
     return url, key
 
 
-def request(url, key, path, body=None):
+def request(url, key, path, body=None, *, method=None):
     u = urlsplit(url)
     connection = (
         http.client.HTTPSConnection
@@ -111,7 +112,7 @@ def request(url, key, path, body=None):
     with closing(connection(u.hostname, u.port, timeout=60)) as conn:
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
         conn.request(
-            "GET" if data is None else "POST",
+            method or ("GET" if data is None else "POST"),
             "/api/v1/" + path,
             body=data,
             headers={
@@ -126,6 +127,49 @@ def request(url, key, path, body=None):
         if not isinstance(reply, dict):
             raise http.client.HTTPException("Invalid API response.")
         return reply
+
+
+def current_digest(url, key, ident):
+    row = request(url, key, f"pages/{ident}/receipt")
+    digest = row.get("sha256")
+    if (
+        row.get("id") != ident
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        raise ValueError("Unexpected receipt.")
+    return digest
+
+
+def refresh(ident, source):
+    if not re.fullmatch("[0-9a-f]{32}", ident):
+        raise ValueError("Expected a page ID.")
+    config = CONFIG.with_name("refresh.env")
+    if source is None:
+        url, ingest = configuration()
+        current_digest(url, ingest, ident)  # Confirm an existing page before pairing.
+        key = secrets.token_hex(32)
+        with config.open("x", encoding="utf-8") as f:
+            f.write(f"PAGESHELF_URL={url}\nREFRESH_KEY={key}\n")
+        # Only the verifier goes to the server. Never print the bearer credential.
+        return ident + ":" + hashlib.sha256(key.encode()).hexdigest()
+
+    url, key = configuration(config, "REFRESH_KEY")
+    previous = current_digest(url, key, ident)
+    raw, digest = inspect(source)
+    if previous != digest:
+        result = request(
+            url,
+            key,
+            f"pages/{ident}/content",
+            {"previous": previous, "html": raw.decode("utf-8")},
+            method="PUT",
+        )
+        if result != {"id": ident, "sha256": digest}:
+            raise ValueError("Unexpected update response.")
+    if current_digest(url, key, ident) != digest:
+        raise ValueError("Remote verification failed.")
+    return f"{url}/?page={ident}"
 
 
 def deliver(url, key, path, raw, digest):
@@ -228,6 +272,17 @@ def main():
         enqueue = subs.add_parser(command, help=help_text)
         enqueue.add_argument("category")
         enqueue.add_argument("source", type=Path)
+    link = subs.add_parser(
+        "prepare-refresh",
+        help="Generate a private refresh key and print its server binding",
+    )
+    link.add_argument("id")
+    update = subs.add_parser(
+        "refresh",
+        help="Replace and verify one explicitly paired document without queuing it",
+    )
+    update.add_argument("id")
+    update.add_argument("source", type=Path)
     subs.add_parser("plan", help="List pending files without network access")
     submit = subs.add_parser("sync", help="Send pending files and verify receipts")
     submit.add_argument(
@@ -237,6 +292,9 @@ def main():
     )
     try:
         args = parser.parse_args()
+        if args.command in {"prepare-refresh", "refresh"}:
+            print(refresh(args.id, getattr(args, "source", None)))
+            return 0
         if INBOX.is_symlink() or ROOT.is_symlink():
             raise ValueError("Outbox must not be a symlink.")
         INBOX.mkdir(parents=True, mode=0o700, exist_ok=True)

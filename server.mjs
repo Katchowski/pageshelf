@@ -62,9 +62,15 @@ function label(value, name, limit) {
   return value.trim().normalize('NFC');
 }
 
-export function createShelf({dir, admin, ingest, secure = true}) {
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export function createShelf({dir, admin, ingest, secure = true, refreshTarget = ''}) {
   if (![admin, ingest].every(k => typeof k === 'string' && /^[a-zA-Z0-9_-]{32,128}$/.test(k)) || admin === ingest) {
     throw new Error('Configure distinct admin and ingest keys (32–128 URL-safe characters).');
+  }
+  const target = /^([a-f0-9]{32}):([a-f0-9]{64})$/.exec(refreshTarget);
+  if (refreshTarget !== '' && (!target || [sha256(admin),sha256(ingest)].includes(target[2]))) {
+    throw new Error('Configure a page ID and a distinct refresh key digest, or leave REFRESH_TARGET empty.');
   }
   mkdirSync(dir, {recursive:true, mode:0o700});
   const db = new DatabaseSync(join(dir,'library.sqlite'));
@@ -82,6 +88,8 @@ export function createShelf({dir, admin, ingest, secure = true}) {
 
   const insert = db.prepare(`INSERT INTO pages(id,title,filename,category,created,size,sha256,content)
     VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(sha256) DO NOTHING`);
+  const replaceContent = db.prepare(`UPDATE OR IGNORE pages SET size=?,sha256=?,content=?
+    WHERE id=? AND sha256=? RETURNING id,sha256`);
   const byDigest = db.prepare('SELECT id, sha256 FROM pages WHERE sha256=?');
   const receipt = db.prepare('SELECT id, sha256 FROM pages WHERE id=?');
   const file = db.prepare('SELECT filename, content FROM pages WHERE id=?');
@@ -114,15 +122,32 @@ export function createShelf({dir, admin, ingest, secure = true}) {
     if (!/\.html?$/i.test(filename) || /[\\/]/.test(filename)) fail(400, 'Choose an .html or .htm file.');
     const title = label(body.title,'title',160);
     const category = label(body.category,'category',64);
-    const {html} = body;
+    const {content,digest} = documentBytes(body.html);
+    const result = insert.run(randomBytes(16).toString('hex'), title, filename, category, Date.now(), content.length, digest, content);
+    return send(res, result.changes ? 201 : 200, byDigest.get(digest));
+  }
+
+  function documentBytes(html) {
     if (typeof html !== 'string' || !html.trim() || html.includes('\0') || !html.isWellFormed()) {
       fail(400,'Choose a non-empty UTF-8 HTML file.');
     }
     const content = Buffer.from(html);
     if (content.length > 16 * 1024 * 1024) fail(413, 'Pages must be 16 MiB or smaller.');
-    const digest = createHash('sha256').update(content).digest('hex');
-    const result = insert.run(randomBytes(16).toString('hex'), title, filename, category, Date.now(), content.length, digest, content);
-    return send(res, result.changes ? 201 : 200, byDigest.get(digest));
+    return {content,digest:sha256(content)};
+  }
+
+  function refresh(res,id,body) {
+    if (Object.keys(body).length !== 2 || typeof body.previous !== 'string' || !/^[a-f0-9]{64}$/.test(body.previous)) {
+      fail(400,'Expected html and the previous SHA-256.');
+    }
+    const {content,digest} = documentBytes(body.html);
+    // One conditional write: stale clients and conflicts with other documents leave both intact.
+    const row = replaceContent.get(content.length,digest,content,id,body.previous);
+    if (!row) {
+      if (!receipt.get(id)) fail(404,'Page not found.');
+      fail(409,'Page changed or content already belongs to another page.');
+    }
+    return send(res,200,row);
   }
 
   const ui = bundle();
@@ -163,10 +188,17 @@ export function createShelf({dir, admin, ingest, secure = true}) {
       res.setHeader('Set-Cookie',`${name}=; Max-Age=0; ${flags}`);
       return send(res,204);
     }
-    const match = /^\/api\/v1\/pages\/([a-f0-9]{32})(?:\/(receipt|download|view|state))?$/.exec(path);
+    const match = /^\/api\/v1\/pages\/([a-f0-9]{32})(?:\/(receipt|download|view|state|content))?$/.exec(path);
     const upload = method === 'POST' && path === pages;
     const verify = method === 'GET' && match?.[2] === 'receipt';
-    if (!owner && !((upload || verify) && equal(auth, 'Bearer ' + ingest))) fail(401, 'Sign in with your library key.');
+    // Automation can only inspect its own receipt and replace that one page's HTML.
+    const scoped = target && match?.[1] === target[1] && /^Bearer [a-zA-Z0-9_-]{32,128}$/.test(auth)
+      && equal(sha256(auth.slice(7)),target[2]);
+    if (method === 'PUT' && match?.[2] === 'content') {
+      if (!scoped) fail(401,'Use the scoped refresh key.');
+      return refresh(res,match[1],await readBody(req,36 * 1024 * 1024));
+    }
+    if (!owner && !(verify && scoped) && !((upload || verify) && equal(auth, 'Bearer ' + ingest))) fail(401, 'Sign in with your library key.');
     if (upload) return store(res, await readBody(req, 36 * 1024 * 1024));
     if (match?.[2]==='state') {
       if (method==='PUT') return saveState(req,res,match[1]);
@@ -240,7 +272,7 @@ if (import.meta.main) {
   process.umask(0o077);
   const server = createShelf({
     dir:process.env.DATA_DIR || 'data', admin:process.env.ADMIN_KEY, ingest:process.env.INGEST_KEY,
-    secure:process.env.SECURE_COOKIE !== 'false'
+    refreshTarget:process.env.REFRESH_TARGET, secure:process.env.SECURE_COOKIE !== 'false'
   });
   server.listen(Number(process.env.PORT || 8080), process.env.HOST || '127.0.0.1', () => {
     console.log(`Pageshelf listening on port ${server.address().port}`);

@@ -9,14 +9,16 @@ import * as shelf from '../server.mjs';
 
 const key = () => randomBytes(32).toString('hex');
 const pages = '/api/v1/pages';
-async function setup(t, dir = mkdtempSync(join(tmpdir(), 'shelf-'))) {
+async function setup(t, dir = mkdtempSync(join(tmpdir(), 'shelf-')), refreshTarget = '') {
   const admin = key(), ingest = key();
-  const server = shelf.createShelf({dir, admin, ingest, secure:false});
+  const server = shelf.createShelf({dir, admin, ingest, secure:false, refreshTarget});
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => {
-    await new Promise(resolve => server.close(resolve));
-    rmSync(dir, {force:true, recursive:true});
+    if (server.listening) {
+      await new Promise(resolve => server.close(resolve));
+      rmSync(dir, {force:true, recursive:true});
+    }
   });
   function call(path=pages, {token=admin, method, body, headers}={}) {
     return fetch(`http://127.0.0.1:${server.address().port}${path}`, {
@@ -25,7 +27,7 @@ async function setup(t, dir = mkdtempSync(join(tmpdir(), 'shelf-'))) {
         'Content-Type':'application/json', ...headers}
     });
   }
-  return {call, admin, ingest, dir};
+  return {call, admin, ingest, dir, server};
 }
 
 test('library starts empty and is private even to the ingestion client', async t => {
@@ -57,6 +59,49 @@ test('ingest stores the original HTML once; verify receipt and download exact by
   const data = await call(url);
   assert.match(data.headers.get('content-disposition'), /^attachment;/);
   assert.deepEqual(Buffer.from(await data.arrayBuffer()),Buffer.from(sample.html));
+});
+
+test('opt-in refresh replaces only one document, preserving links, metadata and saved progress', async t => {
+  const initial = await setup(t);
+  const {id,sha256} = await (await initial.call(pages,{body:sample})).json();
+  const other = await (await initial.call(pages,{body:{...sample,html:'other'}})).json();
+  const path = `${pages}/${id}`, token = key();
+  const hash = s => createHash('sha256').update(s).digest('hex');
+  const put = {method:'PUT',token,body:{previous:sha256,html:'new report ✓'}};
+  assert.equal((await initial.call(path+'/content',put)).status,401);
+  await initial.call(path,{method:'PATCH',body:{starred:true,category:'My reports'}});
+  await initial.call(path+'/state',{method:'PUT',body:{revision:0,state:{filter:'weekly'}}});
+  const before = (await (await initial.call()).json()).find(row=>row.id===id);
+  await new Promise(resolve=>initial.server.close(resolve));
+  const {call,ingest} = await setup(t,initial.dir,`${id}:${hash(token)}`);
+  const content = path+'/content';
+  const result = await call(content,put);
+  assert.equal(result.status,200);
+  const now = {id,sha256:hash(put.body.html)};
+  assert.deepEqual(await result.json(),now);
+  assert.deepEqual(await (await call(path+'/receipt',{token})).json(),now);
+  for (const bad of [null,ingest,key()]) assert.equal((await call(content,{...put,token:bad})).status,401);
+  for (const denied of [pages,path+'/state',path+'/view',path+'/download',`${pages}/${other.id}/receipt`]) {
+    assert.equal((await call(denied,{token})).status,401);
+  }
+  assert.equal((await call(`${pages}/${other.id}/content`,put)).status,401);
+  assert.equal((await call(path,{method:'DELETE',token})).status,401);
+  assert.equal((await call(content,put)).status,409);
+  const change = body=>call(content,{...put,body:{previous:now.sha256,...body}});
+  assert.equal((await change({html:'other'})).status,409);
+  for (const bad of [{html:' '},{html:'x',previous:null},{html:42},{html:'x',title:'oops'}]) {
+    assert.equal((await change(bad)).status,400);
+  }
+  assert.equal((await change({html:put.body.html})).status,200);
+  const all = await (await call()).json();
+  assert.equal(all.length,2);
+  assert.deepEqual(all.find(r=>r.id===id),{...before,...now,size:Buffer.byteLength(put.body.html)});
+  assert.deepEqual(await (await call(path+'/state')).json(),{revision:1,state:{filter:'weekly'}});
+  for (const suffix of ['/view','/download']) assert.equal(await (await call(path+suffix)).text(),put.body.html);
+  const writes = await Promise.all(['next','also next'].map(html=>change({html})));
+  assert.deepEqual(writes.map(r=>r.status).sort(),[200,409]);
+  await call(path,{method:'DELETE'});
+  assert.equal((await change({html:'no recreation'})).status,404);
 });
 
 test('search matches across metadata; refile, favorite and delete a page by stable ID', async t => {
